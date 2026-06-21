@@ -26,57 +26,81 @@ export async function GET(request) {
     const serpResponse = await axios.get(serpUrl);
     const properties = serpResponse.data.properties || [];
 
-    // Initialize Gemini API
-    const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+    // 1. Process properties using plain JavaScript for maximum speed and to ensure we get all 40
+    let totalPrices = 0;
+    let validPricesCount = 0;
+    
+    properties.slice(0, 40).forEach(p => {
+      if (p.total_rate && p.total_rate.lowest) {
+        totalPrices += p.total_rate.lowest;
+        validPricesCount++;
+      }
+    });
+    
+    const avgPrice = validPricesCount > 0 ? totalPrices / validPricesCount : 0;
 
-    // Pre-process properties to simplify the payload for Gemini and ensure image is a clean string
-    const propertiesToSend = properties.slice(0, 40).map(p => ({
-      name: p.name,
-      description: p.description,
-      total_rate: p.total_rate,
-      rating: p.rating,
-      reviews: p.reviews,
-      amenities: p.amenities,
-      image: p.images && p.images.length > 0 ? (p.images[0].original_image || p.images[0].thumbnail) : null,
-      link: p.link,
-      property_token: p.property_token
-    }));
+    let hotels = properties.slice(0, 40).map(p => {
+      const rawPrice = p.total_rate && p.total_rate.lowest ? p.total_rate.lowest : 0;
+      const formattedPrice = rawPrice > 0 ? `₹${rawPrice.toLocaleString('en-IN')}` : "Price unavailable";
+      const isBestValue = p.rating && p.rating >= 4.3 && rawPrice > 0 && rawPrice <= avgPrice * 1.1;
 
-    const prompt = `You are a luxury travel concierge API.
-You are given a raw JSON array of hotel properties from Google Hotels.
-Your task is to refine this array into a clean JSON output of strictly luxury hotels.
-
-Extract the following structure for each hotel:
-1. "name": The hotel name.
-2. "description": A short, elegant 2-sentence description highlighting luxury and comfort (generate this if missing).
-3. "price": The exact total price formatted as a string with commas and INR currency symbol (e.g. "₹24,500"). Look at total_rate.lowest.
-4. "rawPrice": The exact total price as a raw integer (e.g. 24500).
-5. "rating": The rating (e.g. 4.8).
-6. "reviews": Number of reviews.
-7. "amenities": An array of strings containing top 3-4 amenities (e.g. ["Infinity Pool", "Spa", "Ocean View"]).
-8. "isBestValue": Boolean true if the hotel has a high rating (>= 4.3) AND relatively affordable price compared to others.
-9. "image": The provided 'image' string URL. Ensure it is a valid absolute URL.
-10. "bookingLink": The link provided in the raw data, or "#" if none.
-11. "propertyToken": The exact 'property_token' string from the raw data.
-
-Additionally, evaluate all the hotels and select EXACTLY ONE standout property as the "Smart AI Pick". For this single hotel ONLY, add these two extra fields:
-12. "isSmartAIPick": Boolean true.
-13. "aiReasoning": A 1-sentence explanation of why you chose this specific hotel for a luxury stay.
-
-Return ONLY a valid JSON array of these objects. No markdown, no code blocks, just raw JSON.
-
-Raw Data:
-${JSON.stringify(propertiesToSend)}
-`;
-
-    const aiResponse = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite',
-      contents: prompt,
+      return {
+        name: p.name || "Luxury Hotel",
+        description: p.description || "Experience unparalleled luxury and breathtaking views at this exclusive property. Indulge in world-class amenities and exceptional service for a truly unforgettable stay.",
+        price: formattedPrice,
+        rawPrice: rawPrice,
+        rating: p.rating || null,
+        reviews: p.reviews || 0,
+        amenities: p.amenities ? p.amenities.slice(0, 4) : ["Infinity Pool", "Spa", "Ocean View", "Fine Dining"],
+        isBestValue: !!isBestValue,
+        image: p.images && p.images.length > 0 ? (p.images[0].original_image || p.images[0].thumbnail) : null,
+        bookingLink: p.link || "#",
+        propertyToken: p.property_token || null,
+        isSmartAIPick: false,
+        aiReasoning: null
+      };
     });
 
-    const responseText = aiResponse.text;
-    const jsonStr = responseText.replace(/```json/gi, '').replace(/```/g, '').trim();
-    const hotels = JSON.parse(jsonStr);
+    // 2. Ask Gemini to evaluate the simplified list and pick EXACTLY ONE smart pick
+    try {
+      const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+      const simplifiedList = hotels.map(h => ({
+        name: h.name,
+        price: h.price,
+        rating: h.rating,
+        amenities: h.amenities,
+        propertyToken: h.propertyToken
+      }));
+
+      const prompt = `You are a luxury travel concierge. Review this list of hotels and select EXACTLY ONE as the absolute best "Smart AI Pick" for a luxury stay.
+Return ONLY a valid JSON object with two fields:
+{
+  "smartPickToken": "The exact propertyToken string of your chosen hotel",
+  "reasoning": "A 1-sentence explanation of why you chose this specific hotel for a luxury stay"
+}
+Raw Data:
+${JSON.stringify(simplifiedList)}`;
+
+      const aiResponse = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: prompt,
+      });
+
+      const responseText = aiResponse.text;
+      const jsonStr = responseText.replace(/```json/gi, '').replace(/```/g, '').trim();
+      const aiDecision = JSON.parse(jsonStr);
+
+      if (aiDecision && aiDecision.smartPickToken) {
+        hotels = hotels.map(h => {
+          if (h.propertyToken === aiDecision.smartPickToken) {
+            return { ...h, isSmartAIPick: true, aiReasoning: aiDecision.reasoning };
+          }
+          return h;
+        });
+      }
+    } catch (e) {
+      console.error("Failed to get Smart Pick from Gemini", e);
+    }
 
     return NextResponse.json({ hotels });
 
